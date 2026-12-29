@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, Response
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from PIL import Image
+from template_validation import validate_template, ValidationError, DOCX_MIME, REPX_MIME
 
 ROOT=Path(os.getenv('STORAGE_ROOT','data')).resolve()
 from security import Security
@@ -26,7 +27,7 @@ async def lifespan(app):
  security.init()
  ROOT.mkdir(parents=True,exist_ok=True)
  yield
-app=FastAPI(title='LightFileStorage Core API',version='0.4.0',lifespan=lifespan)
+app=FastAPI(title='LightFileStorage Core API',version='0.5.0',lifespan=lifespan)
 @app.exception_handler(Error)
 async def handle(request,e): return error(e.status,e.code,e.message)
 @app.exception_handler(RequestValidationError)
@@ -75,8 +76,8 @@ class Guard:
 app.add_middleware(Guard)
 P='/api/v1'
 @app.get(P+'/health')
-def health(): return envelope({'status':'ok','version':'0.4.0'})
-TYPES={'.png':('image/png','images'),'.jpg':('image/jpeg','images'),'.jpeg':('image/jpeg','images'),'.bmp':('image/bmp','images'),'.webp':('image/webp','images'),'.pdf':('application/pdf','documents')}
+def health(): return envelope({'status':'ok','version':'0.5.0'})
+TYPES={'.png':('image/png','images'),'.jpg':('image/jpeg','images'),'.jpeg':('image/jpeg','images'),'.bmp':('image/bmp','images'),'.webp':('image/webp','images'),'.pdf':('application/pdf','documents'),'.docx':(DOCX_MIME,'documents'),'.repx':(REPX_MIME,'documents')}
 
 def locate(id):
  try:
@@ -114,7 +115,9 @@ def save(files,root=None):
     out.flush(); os.fsync(out.fileno())
    if not size: fail(422,'INVALID_FILE_CONTENT','Empty file')
    try:
-    if category=='images':
+    if ext in ('.docx','.repx'):
+     validate_template(dest,ext,f.content_type)
+    elif category=='images':
      with Image.open(dest) as im:
       if im.width*im.height>25_000_000 or Image.MIME.get(im.format)!=mime: raise ValueError()
       im.verify()
@@ -122,6 +125,7 @@ def save(files,root=None):
     else:
      with dest.open('rb') as r:
       if r.read(5)!=b'%PDF-': raise ValueError()
+   except ValidationError as e: fail(e.status,e.code,e.message)
    except Exception: fail(422,'INVALID_FILE_CONTENT','Invalid file signature or image')
    m={'fileId':id,'relativePath':f'{now:%Y/%m/%d}/{token}/content{ext}','originalName':Path((f.filename or '').replace('\\','/')).name,'contentType':mime,'size':size,'sha256':h.hexdigest(),'createdAt':now.isoformat(),'category':category,'downloadUrl':f'{P}/files/{id}/download','previewUrl':f'{P}/files/{id}/preview' if category=='images' else None,'deleted':False,'version':1}
    (temp/'metadata.json').write_text(json.dumps(m),encoding='utf-8')
@@ -273,7 +277,7 @@ from fastapi.responses import HTMLResponse
 def admin_page():
  return HTMLResponse(Path(__file__).with_name('admin.html').read_text(encoding='utf-8'),headers={'Cache-Control':'no-store','X-Frame-Options':'DENY','Content-Security-Policy':"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src blob:; base-uri 'none'; frame-ancestors 'none'"})
 @app.get(P+'/admin/files')
-def admin_files(q:str='',day:str='',category:str='',deleted:bool=False,page:int=1):
+def admin_files(q:str='',day:str='',category:str='',deleted:bool=False,page:int=1,extension:str=''):
  if page<1: fail(400,'INVALID_REQUEST','Invalid page')
  items=[]; count=0; size=0; trash=0
  for path in ROOT.glob('[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/*/metadata.json'):
@@ -281,7 +285,7 @@ def admin_files(q:str='',day:str='',category:str='',deleted:bool=False,page:int=
   except (OSError,ValueError): continue
   if m.get('deleted'): trash+=1
   else: count+=1; size+=m.get('size',0)
-  if bool(m.get('deleted'))!=deleted or (day and not m['createdAt'].startswith(day)) or (category and m['category']!=category) or (q.casefold() not in (m['originalName']+' '+m['fileId']).casefold()): continue
+  if bool(m.get('deleted'))!=deleted or (day and not m['createdAt'].startswith(day)) or (category and m['category']!=category) or (extension and Path(m['relativePath']).suffix.lower()!=extension.lower()) or (q.casefold() not in (m['originalName']+' '+m['fileId']).casefold()): continue
   items.append(public(m))
  items.sort(key=lambda m:m['createdAt'],reverse=True)
  disk=shutil.disk_usage(ROOT)
